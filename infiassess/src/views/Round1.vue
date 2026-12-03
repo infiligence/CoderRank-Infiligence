@@ -204,8 +204,26 @@
         </div>
       </div>
 
-      <!-- Question card area -->
-      <div class="r1-content">
+      <!-- Save failure (stays until a save succeeds) -->
+      <div v-if="submitError || timeUp" class="px-4 pt-4">
+        <v-alert v-if="submitError" type="error" prominent class="mx-auto mb-0" max-width="820">
+          <div class="d-flex align-center flex-wrap" style="gap:12px">
+            <span style="flex:1;min-width:240px">{{ submitError }}</span>
+            <v-btn color="white" light :loading="submitting" @click="retrySubmit">Retry</v-btn>
+          </div>
+        </v-alert>
+        <v-alert v-else type="info" text class="mx-auto mb-0" max-width="820">
+          Time is up. Saving your answers… Do not close this window.
+        </v-alert>
+      </div>
+      <div v-else-if="submitting && answersLocked" class="px-4 pt-4">
+        <v-alert type="info" text class="mx-auto mb-0" max-width="820">
+          Saving your answers… Do not close this window.
+        </v-alert>
+      </div>
+
+      <!-- Question card area (hidden once time is up or the final submit was attempted) -->
+      <div v-if="!answersLocked" class="r1-content">
         <v-row justify="center">
           <v-col cols="12" md="8" lg="7">
 
@@ -491,7 +509,22 @@
                 {{ candidate ? `${candidate.collegeName} · Roll ${candidate.rollNumber}` : '' }}
               </span>
             </div>
+            <v-btn text x-small class="mt-8" style="opacity:0.55" @click="nextCandidateDialog = true">
+              Start next candidate (invigilator)
+            </v-btn>
           </v-card>
+          <v-dialog v-model="nextCandidateDialog" max-width="440">
+            <v-card class="ia-card pa-6" elevation="0">
+              <p class="black--text text-h6 font-weight-600 mb-3">Start next candidate?</p>
+              <p class="text-body-2 mb-5" style="color:rgba(17,17,17,0.7)">
+                This clears the finished session from this browser and opens the registration screen.
+              </p>
+              <div class="d-flex justify-end" style="gap:12px">
+                <v-btn outlined class="ia-btn-outline" @click="nextCandidateDialog = false">Cancel</v-btn>
+                <v-btn color="primary" class="ia-btn" @click="startNextCandidate">Start next candidate</v-btn>
+              </div>
+            </v-card>
+          </v-dialog>
         </v-col>
       </v-row>
     </div>
@@ -503,12 +536,17 @@
           <v-card class="ia-card pa-10 text-center" elevation="0">
             <v-icon size="64" color="error" class="mb-4">mdi-calendar-remove-outline</v-icon>
             <h2 class="black--text text-h5 font-weight-700 mb-3">Assessment Not Available</h2>
-            <p class="text-body-1 mb-2" style="color:rgba(17,17,17,0.7)">
-              This assessment link is only active on its scheduled placement date.
+            <p v-if="notOpen" class="text-body-1 mb-0" style="color:rgba(17,17,17,0.7)">
+              This assessment is not open yet. Please wait for the invigilator.
             </p>
-            <p class="text-body-2 mb-0" style="color:rgba(17,17,17,0.5)">
-              Contact your Placement Coordinator for the Assessment link.
-            </p>
+            <template v-else>
+              <p class="text-body-1 mb-2" style="color:rgba(17,17,17,0.7)">
+                This assessment link is only active on its scheduled placement date.
+              </p>
+              <p class="text-body-2 mb-0" style="color:rgba(17,17,17,0.5)">
+                Contact your Placement Coordinator for the Assessment link.
+              </p>
+            </template>
           </v-card>
         </v-col>
       </v-row>
@@ -526,6 +564,21 @@ import { firebaseService } from '@/services/firebaseService'
 import { monitoringService } from '@/services/monitoringService'
 import CodeEditor from '@/components/CodeEditor.vue'
 import { RUNNER_URL } from '@/config'
+import { todayIST } from '@/utils/date'
+
+const SAVE_TIMEOUT_MS = 20000  // an offline Firestore write never rejects by itself
+const START_TIMEOUT_MS = 8000
+const RUN_TIMEOUT_MS = 30000
+const SAVE_ERROR = 'Your answers could not be saved. Check the connection and press Retry. Do not close this window — call the invigilator.'
+const RUNNER_BUSY = 'Runner is busy, try again in a moment'
+
+function withTimeout(promise, ms) {
+  let timer
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('Timed out')), ms)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
 
 export default {
   name: 'Round1',
@@ -537,6 +590,14 @@ export default {
       initializing: true,
       loading: false,
       submitting: false,
+      submitError: '',          // shown with a Retry button while a save has failed
+      failedAction: null,       // 'section' | 'final'
+      timeUp: false,
+      pendingAutoSubmit: false, // timer expired while another save was in flight
+      submitAttempted: false,   // a final submit has been sent at least once
+      submissionWritten: false, // answers saved; only the status update remains
+      notOpen: false,           // drive.round1Active === false
+      nextCandidateDialog: false,
 
       org: null,
       drive: null,
@@ -582,6 +643,11 @@ export default {
   },
 
   computed: {
+    // Once time is up, or a final submit has been sent, later edits could not be
+    // saved reliably, so the questions are hidden.
+    answersLocked() {
+      return this.timeUp || this.submitAttempted
+    },
     // Info panel: standard libraries available in the runner for the selected
     // language. The runner ships full toolchains but does NOT auto-inject imports
     // — candidates must include what they use.
@@ -684,6 +750,14 @@ export default {
     this.orgSlug = this.$route.params.orgSlug
     this.driveId = this.$route.params.driveId
 
+    // ?fresh=1 (invigilator): drop this drive's saved session, then clean the URL.
+    if (this.$route.query.fresh === '1') {
+      localStorage.removeItem(this.sessionKey())
+      const query = { ...this.$route.query }
+      delete query.fresh
+      this.$router.replace({ query }).catch(() => {})
+    }
+
     try {
       const [org, drive, questions] = await Promise.all([
         firebaseService.getOrg(this.orgSlug),
@@ -700,8 +774,15 @@ export default {
       // College is fixed by the assessment link.
       this.form.collegeName = (org && org.name) || this.orgSlug
 
+      if (this.drive && this.drive.round1Active === false) {
+        this.notOpen = true
+        this.phase = 'invalid'
+        this.initializing = false
+        return
+      }
+
       // The link is only valid ON the drive's placement date.
-      const today = new Date().toISOString().slice(0, 10)
+      const today = todayIST()
       if (this.drive && this.drive.placementDate && today !== this.drive.placementDate) {
         this.phase = 'invalid'
         this.initializing = false
@@ -740,13 +821,17 @@ export default {
           this.currentIndex = session.currentIndex || 0
           this.startTime = session.startTime
           this.deadline = session.deadline
+          this.submitAttempted = !!session.submitAttempted
+          this.submissionWritten = !!session.submissionWritten
 
           if (Date.now() >= this.deadline) {
             // Time already expired while away — auto-submit immediately.
+            this.timeUp = true
             this.phase = 'assessment'
             this.$nextTick(() => this.finalize(true))
           } else {
             this.phase = 'assessment'
+            if (this.submitAttempted) this.showSubmitError('final')
             this.tickTimer()
             this.$nextTick(() => {
               this.startTimer()
@@ -814,6 +899,8 @@ export default {
         sectionIndex: this.sectionIndex,
         submittedSections: this.submittedSections,
         selectionIds,
+        submitAttempted: this.submitAttempted,
+        submissionWritten: this.submissionWritten,
         completed: false,
         ...extra,
       }
@@ -874,7 +961,7 @@ export default {
           department: this.form.department.trim(),
           collegeName: this.form.collegeName.trim(),
           rollNumber: this.form.rollNumber.trim(),
-          placementDate: this.drive?.placementDate || new Date().toISOString().slice(0, 10),
+          placementDate: this.drive?.placementDate || todayIST(),
         })
         this.candidate = candidate
         this.phase = 'ready'
@@ -890,8 +977,25 @@ export default {
     // ── Start round ─────────────────────────────────────────────────────────
     async startRound() {
       this.loading = true
+      // Re-check the drive: the admin may have closed Round 1 since page load.
+      try {
+        const drive = await withTimeout(firebaseService.getDrive(this.orgSlug, this.driveId), START_TIMEOUT_MS)
+        if (drive) this.drive = drive
+      } catch (e) {
+        console.warn('Could not re-check the drive', e)
+      }
+      if (this.drive && this.drive.round1Active === false) {
+        this.notOpen = true
+        this.phase = 'invalid'
+        this.loading = false
+        return
+      }
       // Mark started server-side so a second device with the same roll is blocked.
-      firebaseService.markRound1Started(this.orgSlug, this.driveId, this.candidate.email)
+      try {
+        await withTimeout(firebaseService.markRound1Started(this.orgSlug, this.driveId, this.candidate.email), START_TIMEOUT_MS)
+      } catch (e) {
+        console.warn('Could not mark Round 1 as started', e)
+      }
       this.buildSelection()          // sample this candidate's random question set
       this.sectionIndex = 0
       this.currentIndex = 0
@@ -937,85 +1041,138 @@ export default {
     },
 
     // ── Section submit / finalize ─────────────────────────────────────────────
+    // Audit entries are best-effort: never awaited, never able to break a save.
+    async logAudit(event) {
+      try {
+        await firebaseService.logAuditEvent(this.orgSlug, this.driveId, this.candidate.email, 1, event)
+      } catch (e) {
+        console.warn('Audit log failed', e)
+      }
+    },
+    showSubmitError(action) {
+      this.failedAction = action
+      this.submitError = SAVE_ERROR
+    },
+    currentSelectionIds() {
+      const selectionIds = {}
+      Object.keys(this.selection).forEach(k => { selectionIds[k] = this.selection[k].map(q => q.id) })
+      return selectionIds
+    },
+    // Run an auto-submit that arrived while another save was in flight.
+    runPendingAutoSubmit() {
+      if (!this.pendingAutoSubmit || this.phase === 'done') return
+      this.pendingAutoSubmit = false
+      this.finalize(true)
+    },
+    retrySubmit() {
+      if (this.submitting) return
+      const expired = this.timeUp || Date.now() >= this.deadline
+      if (expired || this.failedAction === 'final') this.finalize(expired)
+      else this.submitSection()
+    },
+
     async submitSection() {
       if (this.submitting) return
       this.confirmSectionDialog = false
 
-      if (this.isLastSection) {
-        await this.finalize(false)
+      if (this.isLastSection || this.answersLocked) {
+        await this.finalize(this.timeUp)
         return
       }
 
       this.submitting = true
-      const key = this.currentSectionKey
-      if (key && !this.submittedSections.includes(key)) this.submittedSections.push(key)
-      await firebaseService.logAuditEvent(this.orgSlug, this.driveId, this.candidate.email, 1, {
-        type: 'section_submit',
-        section: key,
-        answered: this.sectionAnsweredCount,
-        total: this.currentSectionQuestions.length,
-      })
-      // Persist progress immediately so the section shows up for admins right away.
-      const selectionIds = {}
-      Object.keys(this.selection).forEach(k => { selectionIds[k] = this.selection[k].map(q => q.id) })
-      await firebaseService.saveRound1Progress(this.orgSlug, this.driveId, this.candidate.email, {
-        answers: { ...this.answers },
-        codeLanguages: { ...this.codeLangs },
-        selectionIds,
-        submittedSections: [...this.submittedSections],
-        startTime: this.startTime,
-      })
-      // Advance to the next section; locked out of the previous one.
-      this.sectionIndex++
-      this.currentIndex = 0
-      this.saveSession()
-      this.submitting = false
+      try {
+        const key = this.currentSectionKey
+        const answered = this.sectionAnsweredCount
+        const total = this.currentSectionQuestions.length
+        const submittedSections = this.submittedSections.includes(key)
+          ? [...this.submittedSections]
+          : [...this.submittedSections, key]
+        // Persist progress immediately so the section shows up for admins right away.
+        await withTimeout(firebaseService.saveRound1Progress(this.orgSlug, this.driveId, this.candidate.email, {
+          answers: { ...this.answers },
+          codeLanguages: { ...this.codeLangs },
+          selectionIds: this.currentSelectionIds(),
+          submittedSections,
+          startTime: this.startTime,
+        }), SAVE_TIMEOUT_MS)
+        this.logAudit({ type: 'section_submit', section: key, answered, total })
+        // Advance to the next section; locked out of the previous one.
+        this.submittedSections = submittedSections
+        this.sectionIndex++
+        this.currentIndex = 0
+        this.submitError = ''
+        this.saveSession()
+      } catch (e) {
+        console.error('Section save error', e)
+        this.showSubmitError('section')
+      } finally {
+        this.submitting = false
+        this.runPendingAutoSubmit()
+      }
     },
 
     async finalize(autoSubmit = false) {
-      if (this.submitting) return
+      if (this.phase === 'done') return
+      if (autoSubmit) this.timeUp = true
+      if (this.submitting) {
+        if (autoSubmit) this.pendingAutoSubmit = true
+        return
+      }
       this.submitting = true
       this.confirmSectionDialog = false
-      this.clearTimer()
-
-      // Mark the section in progress as submitted too.
-      if (this.currentSectionKey && !this.submittedSections.includes(this.currentSectionKey)) {
-        this.submittedSections.push(this.currentSectionKey)
-      }
-
-      if (autoSubmit) {
-        await firebaseService.logAuditEvent(this.orgSlug, this.driveId, this.candidate.email, 1, {
-          type: 'auto_submit',
-          reason: 'timer_expired',
-        })
-      }
-
-      monitoringService.stop()
-      const monitoringSummary = monitoringService.getSummary()
-
-      const selectionIds = {}
-      Object.keys(this.selection).forEach(k => { selectionIds[k] = this.selection[k].map(q => q.id) })
 
       try {
-        await firebaseService.submitRound1(this.orgSlug, this.driveId, this.candidate.email, {
+        // Mark the section in progress as submitted too.
+        const key = this.currentSectionKey
+        const submittedSections = key && !this.submittedSections.includes(key)
+          ? [...this.submittedSections, key]
+          : [...this.submittedSections]
+
+        const isRetry = this.submitAttempted
+        this.submitAttempted = true
+        this.saveSession()
+        if (autoSubmit && !isRetry) this.logAudit({ type: 'auto_submit', reason: 'timer_expired' })
+
+        await withTimeout(firebaseService.submitRound1(this.orgSlug, this.driveId, this.candidate.email, {
           answers: { ...this.answers },
           codeLanguages: { ...this.codeLangs },
           codingForcedZero: Object.keys(this.forcedZero).filter(k => this.forcedZero[k]),
-          selectionIds,
-          submittedSections: [...this.submittedSections],
+          selectionIds: this.currentSelectionIds(),
+          submittedSections,
           startTime: this.startTime,
-          submitTime: Date.now(),
+          submitTime: Math.min(Date.now(), this.deadline),
           auditEvents: this.auditEvents,
-          monitoringSummary,
-        })
+          monitoringSummary: monitoringService.getSummary(),
+        }, {
+          submissionWritten: this.submissionWritten,
+          isRetry,
+          onSubmissionWritten: () => {
+            this.submissionWritten = true
+            if (this.phase !== 'done') this.saveSession()
+          },
+        }), SAVE_TIMEOUT_MS)
+
+        this.clearTimer()
+        monitoringService.stop()
+        this.submittedSections = submittedSections
+        this.submitError = ''
         this.phase = 'done'
         // Permanently lock this session — no re-entry after submit/timeout.
         this.saveSession({ completed: true, phase: 'done' })
       } catch (e) {
         console.error('Submit error', e)
+        this.showSubmitError('final')
       } finally {
         this.submitting = false
+        this.runPendingAutoSubmit()
       }
+    },
+
+    // ── Shared machines ──────────────────────────────────────────────────────
+    startNextCandidate() {
+      localStorage.removeItem(this.sessionKey())
+      window.location.reload()
     },
 
     // ── Helpers ──────────────────────────────────────────────────────────────
@@ -1076,12 +1233,19 @@ export default {
       const language = this.codeLangs[q.id] || firebaseService.runnerLang(q.language)
       this.running = true
       this.runResult = null
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), RUN_TIMEOUT_MS)
       try {
         const resp = await fetch(`${RUNNER_URL}/run`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ language, code, stdin: q.sampleInput || '' }),
+          signal: controller.signal,
         })
+        if (resp.status === 503) {
+          this.runResult = { error: RUNNER_BUSY }
+          return
+        }
         const data = await resp.json()
         if (data.error) {
           this.runResult = { error: data.error }
@@ -1096,8 +1260,11 @@ export default {
           code, language, timestamp: Date.now(),
         })
       } catch (e) {
-        this.runResult = { error: 'Runner not reachable. Start it with: node runner/server.js' }
+        this.runResult = {
+          error: e && e.name === 'AbortError' ? RUNNER_BUSY : 'Runner not reachable. Start it with: node runner/server.js',
+        }
       } finally {
+        clearTimeout(timer)
         this.running = false
       }
     },

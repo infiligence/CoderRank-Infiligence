@@ -75,6 +75,33 @@
           <audit-trail-panel :candidate="candidate" />
         </div>
 
+        <!-- Code executions -->
+        <div v-if="sortedExecutions.length" class="mt-6">
+          <div
+            class="executions-toggle"
+            @click="showExecutions = !showExecutions"
+          >
+            <v-icon small class="mr-2" :color="showExecutions ? 'primary' : 'rgba(17,17,17,0.5)'">
+              {{ showExecutions ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
+            </v-icon>
+            <span>{{ sortedExecutions.length }} Code Execution{{ sortedExecutions.length !== 1 ? 's' : '' }}</span>
+          </div>
+          <div v-if="showExecutions" class="executions-list mt-3">
+            <div
+              v-for="(ex, ei) in sortedExecutions"
+              :key="ei"
+              class="execution-item"
+            >
+              <div class="execution-header">
+                <v-chip x-small color="rgba(33,150,243,0.15)" text-color="#2196F3" class="mr-2">{{ ex.language }}</v-chip>
+                <span class="execution-time">{{ formatTimestamp(ex.timestamp) }}</span>
+                <span class="execution-index ml-auto">#{{ ei + 1 }}</span>
+              </div>
+              <pre class="code-block-sm mt-2">{{ ex.code }}</pre>
+            </div>
+          </div>
+        </div>
+
         <!-- Round 2 Code Section -->
         <div v-if="candidate.round2Data" class="mt-8">
           <div class="section-divider mb-6">
@@ -101,33 +128,6 @@
               Final Submitted Code
             </div>
             <pre class="code-block">{{ candidate.round2Data.finalCode }}</pre>
-          </div>
-
-          <!-- Executions -->
-          <div v-if="candidate.executions && candidate.executions.length > 0">
-            <div
-              class="executions-toggle"
-              @click="showExecutions = !showExecutions"
-            >
-              <v-icon small class="mr-2" :color="showExecutions ? 'primary' : 'rgba(17,17,17,0.5)'">
-                {{ showExecutions ? 'mdi-chevron-up' : 'mdi-chevron-down' }}
-              </v-icon>
-              <span>{{ candidate.executions.length }} Code Execution{{ candidate.executions.length !== 1 ? 's' : '' }}</span>
-            </div>
-            <div v-if="showExecutions" class="executions-list mt-3">
-              <div
-                v-for="(ex, ei) in candidate.executions"
-                :key="ei"
-                class="execution-item"
-              >
-                <div class="execution-header">
-                  <v-chip x-small color="rgba(33,150,243,0.15)" text-color="#2196F3" class="mr-2">{{ ex.language }}</v-chip>
-                  <span class="execution-time">{{ formatTimestamp(ex.timestamp) }}</span>
-                  <span class="execution-index ml-auto">#{{ ei + 1 }}</span>
-                </div>
-                <pre class="code-block-sm mt-2">{{ ex.code }}</pre>
-              </div>
-            </div>
           </div>
         </div>
       </v-container>
@@ -226,6 +226,29 @@
 <script>
 import { firebaseService } from '@/services/firebaseService'
 import { RUNNER_URL } from '@/config'
+
+// Audit event type → [icon, colour]
+const EVENT_STYLES = {
+  tab_switch: ['mdi-tab', '#FF9800'],
+  tab_blur: ['mdi-tab', '#FF9800'],
+  tab_hidden: ['mdi-tab-remove', '#FF9800'],
+  tab_visible: ['mdi-tab', '#FF9800'],
+  window_blur: ['mdi-eye-off', '#FF9800'],
+  window_focus: ['mdi-eye', '#9E9E9E'],
+  paste: ['mdi-content-paste', '#FFC107'],
+  right_click: ['mdi-cursor-default-click', '#FFC107'],
+  devtools_opened: ['mdi-code-tags', '#F44336'],
+  devtools_closed: ['mdi-code-tags', '#9E9E9E'],
+  monitoring_start: ['mdi-shield-check', '#4CAF50'],
+  monitoring_stop: ['mdi-shield-off', '#9E9E9E'],
+  section_submit: ['mdi-check', '#4CAF50'],
+  auto_submit: ['mdi-timer-off', '#F44336'],
+  execution: ['mdi-play-circle', '#2196F3'],
+  start: ['mdi-play', '#4CAF50'],
+  submit: ['mdi-check-circle', '#4CAF50'],
+  focus: ['mdi-eye', '#9E9E9E'],
+  default: ['mdi-information', '#9E9E9E'],
+}
 
 // ── Inline child components ──────────────────────────────────────────────────
 
@@ -408,16 +431,14 @@ const AuditTrailPanel = {
   },
   methods: {
     eventIcon(type) {
-      const m = { tab_switch: 'mdi-tab', tab_blur: 'mdi-tab', paste: 'mdi-content-paste', execution: 'mdi-play-circle', start: 'mdi-play', submit: 'mdi-check-circle', focus: 'mdi-eye' }
-      return m[type] || 'mdi-information'
+      return (EVENT_STYLES[type] || EVENT_STYLES.default)[0]
     },
     eventColor(type) {
-      const m = { tab_switch: '#FF9800', tab_blur: '#FF9800', paste: '#FFC107', execution: '#2196F3', start: '#4CAF50', submit: '#4CAF50', focus: '#9E9E9E' }
-      return m[type] || '#9E9E9E'
+      return (EVENT_STYLES[type] || EVENT_STYLES.default)[1]
     },
     eventBg(type) {
-      const m = { tab_switch: 'rgba(255,152,0,0.12)', tab_blur: 'rgba(255,152,0,0.12)', paste: 'rgba(255,193,7,0.12)', execution: 'rgba(33,150,243,0.12)', start: 'rgba(76,175,80,0.12)', submit: 'rgba(76,175,80,0.12)', focus: 'rgba(158,158,158,0.08)' }
-      return m[type] || 'rgba(158,158,158,0.08)'
+      // 8-digit hex: the event colour at about 12% opacity.
+      return `${this.eventColor(type)}1F`
     },
     formatTime(ts) {
       if (!ts) return ''
@@ -428,13 +449,30 @@ const AuditTrailPanel = {
       return new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
     },
     eventLabel(e) {
+      const away = e.durationAwayFormatted || (e.duration ? `${Math.round(e.duration / 1000)}s` : '')
       switch (e.type) {
-        case 'tab_switch': case 'tab_blur': return `Tab switch (away ${e.duration ? Math.round(e.duration / 1000) + 's' : ''})`
-        case 'paste': return `Paste event${e.content ? ': "' + e.content.substring(0, 40) + (e.content.length > 40 ? '...' : '') + '"' : ''}`
+        case 'tab_switch': case 'tab_blur': return `Tab switch${away ? ` (away ${away})` : ''}`
+        case 'tab_hidden': return `Tab hidden${e.switchCount ? ` (switch #${e.switchCount})` : ''}`
+        case 'tab_visible': return `Tab returned${away ? ` (away ${away})` : ''}`
+        case 'window_blur': return 'Window lost focus'
+        case 'window_focus': return 'Window regained focus'
+        case 'paste': {
+          const text = e.pastedSnippet || e.content || ''
+          const length = e.pastedLength != null ? ` (${e.pastedLength} characters)` : ''
+          const snippet = text ? `: "${text.substring(0, 40)}${text.length > 40 ? '...' : ''}"` : ''
+          return `Paste${length}${snippet}`
+        }
+        case 'right_click': return 'Right-click'
+        case 'devtools_opened': return 'DevTools may have been opened'
+        case 'devtools_closed': return 'DevTools closed'
+        case 'monitoring_start': return `Monitoring started (Round ${e.round})`
+        case 'monitoring_stop': return `Monitoring stopped (Round ${e.round})`
+        case 'section_submit': return `Section submitted: ${e.section || ''}${e.total != null ? ` (${e.answered}/${e.total} answered)` : ''}`
+        case 'auto_submit': return 'Auto-submitted (time expired)'
         case 'execution': return `Code executed (${e.language || ''})`
         case 'start': return `Round ${e.round} started`
         case 'submit': return `Round ${e.round} submitted`
-        default: return e.type || 'Event'
+        default: return e.description || e.type || 'Event'
       }
     },
   },
@@ -461,7 +499,7 @@ const AuditTrailPanel = {
             <span class="audit-time ml-2">{{ formatDate(ev.timestamp) }} {{ formatTime(ev.timestamp) }}</span>
           </div>
           <div v-if="ev.type === 'execution' && ev.code" class="audit-code mt-2">
-            <pre>{{ ev.code.substring(0, 200) }}{{ ev.code.length > 200 ? '\n...' : '' }}</pre>
+            <pre>{{ ev.code.substring(0, 200) }}{{ ev.code.length > 200 ? '\\n...' : '' }}</pre>
           </div>
         </div>
       </div>
@@ -541,6 +579,10 @@ export default {
       if (!this.candidate || !this.candidate.round1Data) return null
       return firebaseService.gradeRound1(this.candidate.round1Data, this.questions)
     },
+    sortedExecutions() {
+      const list = (this.candidate && this.candidate.executions) || []
+      return [...list].sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+    },
     otherCandidates() {
       return this.allCandidates.filter(c => c.id !== this.candidateId)
     },
@@ -572,7 +614,7 @@ export default {
     },
     async autoGradeCoding() {
       const g = this.grade
-      if (!g) return
+      if (!g || !this.candidate.round1Data.submitTime) return
       const pending = g.details.filter(d =>
         d.type === 'code' && d.given && String(d.given).trim() &&
         d.marks == null && d.question.testCases && d.question.testCases.length)
@@ -611,6 +653,11 @@ export default {
       const q = detail.question
       const code = detail.rawAnswer || detail.given || ''
       if (!q || this.gradingId) return
+      const submission = this.candidate && this.candidate.round1Data
+      if (!submission || !submission.submitTime) {
+        if (!silent) this.showSnackbar('Candidate has not submitted yet', 'warning')
+        return
+      }
       this.gradingId = q.id
       try {
         const r1 = this.candidate && this.candidate.round1Data

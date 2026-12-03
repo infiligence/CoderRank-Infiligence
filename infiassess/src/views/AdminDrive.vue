@@ -63,9 +63,15 @@
         <div class="main-content">
           <!-- ======================== CANDIDATES TAB ======================== -->
           <div v-if="activeTab === 'candidates'">
-            <div class="content-header">
-              <h2 class="content-title">Candidates</h2>
-              <p class="content-subtitle">{{ candidates.length }} registered candidate{{ candidates.length !== 1 ? 's' : '' }}</p>
+            <div class="content-header d-flex align-center justify-space-between">
+              <div>
+                <h2 class="content-title">Candidates</h2>
+                <p class="content-subtitle">{{ candidates.length }} registered candidate{{ candidates.length !== 1 ? 's' : '' }}</p>
+              </div>
+              <v-btn outlined small class="action-top-btn" :disabled="!candidates.length" @click="exportCsv">
+                <v-icon left small>mdi-download</v-icon>
+                Export CSV
+              </v-btn>
             </div>
 
             <div v-if="candidates.length === 0" class="empty-state">
@@ -115,6 +121,14 @@
                       class="action-btn"
                       @click="$router.push(`/admin/org/${orgId}/drive/${driveId}/candidate/${item.id}`)"
                     >View</v-btn>
+                    <v-btn
+                      x-small
+                      outlined
+                      color="error"
+                      class="action-btn"
+                      :disabled="gradingAll"
+                      @click="confirmReset(item)"
+                    >Reset</v-btn>
                   </div>
                 </template>
               </v-data-table>
@@ -129,6 +143,10 @@
                 <p class="content-subtitle">{{ leaderboard.length }} candidate{{ leaderboard.length !== 1 ? 's' : '' }} ranked by Round 1 score</p>
               </div>
               <div class="d-flex align-center" style="gap:10px">
+                <v-btn outlined small class="action-top-btn" :disabled="!candidates.length" @click="exportCsv">
+                  <v-icon left small>mdi-download</v-icon>
+                  Export CSV
+                </v-btn>
                 <v-btn color="primary" small class="action-top-btn" :loading="gradingAll" @click="gradeAllCoding">
                   <v-icon left small>mdi-code-braces-box</v-icon>
                   Grade all coding
@@ -246,16 +264,20 @@
                         <!-- Correct answer / expected output shown to admin -->
                         <span v-if="q.type === 'single'" class="answer-hint">
                           <v-icon x-small color="#4caf50">mdi-check-circle-outline</v-icon>
-                          Answer: {{ q.correctAnswer != null ? q.correctAnswer : '—' }}
+                          Answer: {{ answerText(q) }}
                         </span>
                         <span v-else-if="q.type === 'mcq'" class="answer-hint">
                           <v-icon x-small color="#4caf50">mdi-check-circle-outline</v-icon>
-                          Answer: {{ (q.correctAnswers && q.correctAnswers.length) ? q.correctAnswers.join(', ') : '—' }}
+                          Answer: {{ answerText(q) }}
                         </span>
                         <span v-else-if="q.type === 'code' && q.sampleOutput" class="answer-hint">
                           <v-icon x-small color="#4caf50">mdi-check-circle-outline</v-icon>
                           Expected: {{ q.sampleOutput }}
                         </span>
+                        <v-chip v-if="hasAnswerKeyProblem(q)" x-small class="ml-2"
+                          color="rgba(220,38,38,0.12)" text-color="#DC2626">
+                          <v-icon x-small left>mdi-alert-circle-outline</v-icon>Answer key problem
+                        </v-chip>
                       </div>
 
                       <!-- Coding test cases (admin-only): shows visible vs hidden -->
@@ -516,7 +538,8 @@
                 class="d-flex align-center mb-2"
               >
                 <v-text-field
-                  v-model="questionDraft.options[oi]"
+                  :value="questionDraft.options[oi]"
+                  @input="v => updateOption(oi, v)"
                   :label="`Option ${oi + 1}`"
                   outlined
                   dense
@@ -539,7 +562,8 @@
                     v-for="(opt, oi) in questionDraft.options"
                     :key="oi"
                     :label="opt || `Option ${oi + 1}`"
-                    :value="oi"
+                    :value="opt"
+                    :disabled="!opt.trim()"
                     color="primary"
                   />
                 </v-radio-group>
@@ -549,10 +573,14 @@
               <div v-if="questionDraft.type === 'mcq'">
                 <div class="section-label mb-2">Correct Answers (select all that apply)</div>
                 <div v-for="(opt, oi) in questionDraft.options" :key="oi">
+                  <!-- Keyed by text: Vuetify checkboxes mistake a changed :value
+                       for a new checked state, so recreate them instead. -->
                   <v-checkbox
+                    :key="`${oi}:${opt}`"
                     v-model="questionDraft.correctAnswers"
                     :label="opt || `Option ${oi + 1}`"
-                    :value="oi"
+                    :value="opt"
+                    :disabled="!opt.trim()"
                     color="primary"
                     dense
                     hide-details
@@ -627,6 +655,25 @@
       </v-card>
     </v-dialog>
 
+    <!-- Reset-candidate confirmation -->
+    <v-dialog v-model="resetDialog.show" max-width="480" persistent>
+      <v-card class="pa-2">
+        <v-card-title class="text-h6">Reset candidate?</v-card-title>
+        <v-card-text v-if="resetDialog.candidate">
+          <p class="mb-2">
+            <strong>{{ resetDialog.candidate.name }}</strong> · Roll <strong>{{ resetDialog.candidate.rollNumber }}</strong>
+          </p>
+          This deletes their answers and logs. They can register again with the same roll number.
+          Open the link with <code>?fresh=1</code> on the browser they used before they restart.
+        </v-card-text>
+        <v-card-actions class="pa-4 pt-0">
+          <v-spacer />
+          <v-btn text :disabled="resetDialog.busy" @click="resetDialog.show = false">Cancel</v-btn>
+          <v-btn color="error" depressed :loading="resetDialog.busy" @click="resetCandidate">Reset</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
     <!-- Delete-all confirmation -->
     <v-dialog v-model="deleteSection.show" max-width="440" persistent>
       <v-card class="pa-2">
@@ -665,6 +712,8 @@
 <script>
 import { firebaseService } from '@/services/firebaseService'
 import { RUNNER_URL, RUNNER_ADMIN_TOKEN } from '@/config'
+import { todayIST } from '@/utils/date'
+import { buildResultsCsv } from '@/utils/resultsCsv'
 
 export default {
   name: 'AdminDrive',
@@ -677,6 +726,7 @@ export default {
       drive: null,
       jsonUpload: { show: false, text: '', error: '', preview: null, section: 'logical', sectionLabel: '', importing: false },
       deleteSection: { show: false, section: null, label: '', count: 0, busy: false },
+      resetDialog: { show: false, candidate: null, busy: false },
       expandedSections: {}, // sections start collapsed; expand on click
       candidates: [],
       questions: [],
@@ -770,7 +820,10 @@ export default {
     async _runCodingGrading({ pendingOnly }) {
       const byId = {}
       this.questions.forEach(q => { byId[q.id] = q })
-      const submitted = this.candidates.filter(c => c.round1Data && c.round1Data.answers)
+      // Only finished tests: writing codingGrades on an unfinished submission makes
+      // the rules reject the candidate's next section save.
+      const submitted = this.candidates.filter(c => c.round1Data && c.round1Data.answers &&
+        (c.round1Data.submitTime || c.round1Status === 'submitted'))
       let graded = 0
       let runnerMissing = false
       const touched = new Set()
@@ -846,6 +899,47 @@ export default {
     },
     visibleCount(q) {
       return (q.testCases || []).filter(tc => tc.visible).length
+    },
+    // ── Reset a candidate ─────────────────────────────────────────────────
+    confirmReset(candidate) {
+      this.resetDialog = { show: true, candidate, busy: false }
+    },
+    async resetCandidate() {
+      const c = this.resetDialog.candidate
+      if (!c || this.resetDialog.busy) return
+      // A grade written mid-reset would recreate the submission and then block
+      // the candidate's next section save.
+      if (this.gradingAll) {
+        this.showSnackbar('Grading in progress — try again in a moment', 'warning')
+        return
+      }
+      this.resetDialog.busy = true
+      this.gradingAll = true
+      let ok = false
+      try {
+        await firebaseService.resetCandidate(this.orgId, this.driveId, c.id)
+        ok = true
+      } catch (e) {
+        console.error(e)
+      }
+      this.gradingAll = false
+      this.resetDialog.busy = false
+      if (ok) this.resetDialog.show = false
+      await this.loadAll()
+      this.showSnackbar(ok ? `${c.name} has been reset` : 'Reset failed — try again', ok ? 'success' : 'error')
+    },
+    // ── Results export ────────────────────────────────────────────────────
+    exportCsv() {
+      const csv = buildResultsCsv(this.candidates, c => this.r1StatusChip(c).label)
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${this.driveId}-results.csv`
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
     },
     // ── Bulk delete a whole section ───────────────────────────────────────
     confirmDeleteSection(section) {
@@ -935,7 +1029,7 @@ export default {
           firebaseService.getDriveProblem(this.orgId, this.driveId),
         ])
         this.org = org || { id: this.orgId, name: this.orgId }
-        this.drive = drive || { id: this.driveId, name: this.driveId, round1Timer: 45, round2Timer: 60, placementDate: new Date().toISOString().slice(0, 10), round1Active: true, round2Active: false }
+        this.drive = drive || { id: this.driveId, name: this.driveId, round1Timer: 45, round2Timer: 60, placementDate: todayIST(), round1Active: true, round2Active: false }
         // Keep departments/round1Counts in the initial literal so they're reactive
         // (Vue 2 can't observe properties added after the object is created).
         this.settings = { round1Counts: { logical: 10, problem: 10, coding: 5 }, departments: [], ...this.drive }
@@ -951,7 +1045,7 @@ export default {
           let r1Score = null
           if (r1 && r1.answers && questions.length > 0) {
             const g = firebaseService.gradeRound1(r1, questions)
-            r1Score = { correct: g.correct, total: g.total, marks: g.marks, maxMarks: g.maxMarks }
+            r1Score = { correct: g.correct, total: g.total, marks: g.marks, maxMarks: g.maxMarks, sections: g.sections }
           }
           // Normalize status from the submission itself (submitTime = finalized),
           // so a lagging candidate-doc status field doesn't strand a finished R1.
@@ -983,9 +1077,10 @@ export default {
         section: q.section || 'logical',
         text: q.text,
         type: q.type,
-        options: q.options ? [...q.options] : ['', '', '', ''],
-        correctAnswer: q.correctAnswer !== undefined ? q.correctAnswer : null,
-        correctAnswers: q.correctAnswers ? [...q.correctAnswers] : [],
+        options: q.options ? q.options.map(String) : ['', '', '', ''],
+        // Legacy index keys are shown (and re-saved) as option text.
+        correctAnswer: firebaseService.resolveAnswer(q.correctAnswer, q.options),
+        correctAnswers: (q.correctAnswers || []).map(v => firebaseService.resolveAnswer(v, q.options)),
         starterCode: q.starterCode || '',
         order: q.order || 1,
       }
@@ -1001,9 +1096,32 @@ export default {
       this.questionDraft.options.push('')
     },
     removeOption(idx) {
-      this.questionDraft.options.splice(idx, 1)
-      if (this.questionDraft.correctAnswer === idx) this.questionDraft.correctAnswer = null
-      this.questionDraft.correctAnswers = this.questionDraft.correctAnswers.filter(i => i !== idx).map(i => i > idx ? i - 1 : i)
+      const [removed] = this.questionDraft.options.splice(idx, 1)
+      if (this.questionDraft.options.includes(removed)) return // a duplicate remains
+      if (this.questionDraft.correctAnswer === removed) this.questionDraft.correctAnswer = null
+      this.questionDraft.correctAnswers = this.questionDraft.correctAnswers.filter(a => a !== removed)
+    },
+    // Answers are stored as option text, so renaming an option must carry the
+    // selection along with it.
+    updateOption(idx, value) {
+      const draft = this.questionDraft
+      const old = draft.options[idx]
+      const unique = draft.options.filter(o => o === old).length === 1
+      this.$set(draft.options, idx, value)
+      if (!unique) return
+      if (draft.correctAnswer === old) draft.correctAnswer = value
+      draft.correctAnswers = draft.correctAnswers.map(a => a === old ? value : a)
+    },
+    answerText(q) {
+      const raw = q.type === 'single' ? [q.correctAnswer] : (q.correctAnswers || [])
+      const text = raw
+        .map(v => firebaseService.resolveAnswer(v, q.options))
+        .filter(v => v != null && v !== '')
+        .join(', ')
+      return text || '—'
+    },
+    hasAnswerKeyProblem(q) {
+      return firebaseService.hasAnswerKeyProblem(q)
     },
     async saveQuestion() {
       if (!this.$refs.questionForm.validate()) return
@@ -1011,6 +1129,10 @@ export default {
       // Preserve fields the form doesn't edit (coding testCases, sampleInput/Output,
       // language, etc.) so editing a coding question never wipes its test cases.
       const existing = idx >= 0 ? this.questions[idx] : {}
+      // Blank options are dropped, so keep only answers that are still options.
+      const options = this.questionDraft.options.filter(o => o.trim() !== '')
+      const correctAnswer = options.includes(this.questionDraft.correctAnswer) ? this.questionDraft.correctAnswer : null
+      const correctAnswers = this.questionDraft.correctAnswers.filter(a => options.includes(a))
       const q = {
         ...existing,
         id: this.questionDraft.id || existing.id || `q_${this.questionDraft.section}_${Date.now()}`,
@@ -1018,11 +1140,9 @@ export default {
         text: this.questionDraft.text,
         type: this.questionDraft.type,
         order: this.questionDraft.order,
-        ...((['single', 'mcq'].includes(this.questionDraft.type)) && {
-          options: this.questionDraft.options.filter(o => o.trim() !== ''),
-        }),
-        ...(this.questionDraft.type === 'single' && { correctAnswer: this.questionDraft.correctAnswer }),
-        ...(this.questionDraft.type === 'mcq' && { correctAnswers: this.questionDraft.correctAnswers }),
+        ...((['single', 'mcq'].includes(this.questionDraft.type)) && { options }),
+        ...(this.questionDraft.type === 'single' && { correctAnswer }),
+        ...(this.questionDraft.type === 'mcq' && { correctAnswers }),
         ...(this.questionDraft.type === 'code' && { starterCode: this.questionDraft.starterCode }),
       }
       if (idx >= 0) {

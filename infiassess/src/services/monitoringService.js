@@ -14,6 +14,7 @@ class MonitoringService {
     this.tabSwitchStart = null
     this.totalTabSwitches = 0
     this.totalTimeAway = 0 // ms
+    this.totalPastes = 0
     this._handlers = {}
     this._devToolsTimer = null
   }
@@ -106,6 +107,7 @@ class MonitoringService {
 
   _onPaste(e) {
     const text = (e.clipboardData || window.clipboardData)?.getData('text') || ''
+    this.totalPastes++
     this._log({
       type: 'paste',
       pastedLength: text.length,
@@ -165,6 +167,7 @@ class MonitoringService {
   getSummary() {
     return {
       totalTabSwitches: this.totalTabSwitches,
+      totalPastes: this.totalPastes,
       totalTimeAway: this.totalTimeAway,
       totalTimeAwayFormatted: this._formatDuration(this.totalTimeAway),
     }

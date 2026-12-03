@@ -4,6 +4,7 @@ import {
   updateDoc, deleteDoc, query, orderBy, serverTimestamp, where, onSnapshot, writeBatch
 } from 'firebase/firestore'
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged } from 'firebase/auth'
+import { todayIST } from '../utils/date'
 
 function isFirebaseConfigured() {
   try {
@@ -84,14 +85,14 @@ export const firebaseService = {
       name: orgSlug.replace(/-/g, ' ').replace(/\b\w/g, c => c.toUpperCase()),
       round1Timer: 45,
       round2Timer: 60,
-      placementDate: new Date().toISOString().slice(0, 10),
+      placementDate: todayIST(),
       round1Active: true,
       round2Active: false,
     }
   },
 
   async createOrg({ name, slug, round1Timer, round2Timer, placementDate }) {
-    const org = { name, slug, round1Timer: round1Timer || 45, round2Timer: round2Timer || 60, placementDate: placementDate || new Date().toISOString().slice(0, 10), round1Active: true, round2Active: false, createdAt: Date.now() }
+    const org = { name, slug, round1Timer: round1Timer || 45, round2Timer: round2Timer || 60, placementDate: placementDate || todayIST(), round1Active: true, round2Active: false, createdAt: Date.now() }
     if (isFirebaseConfigured()) {
       const ref = await addDoc(collection(db, 'orgs'), { ...org, createdAt: serverTimestamp() })
       return { id: ref.id, ...org }
@@ -150,7 +151,7 @@ export const firebaseService = {
   },
 
   async createDrive(orgId, { name, placementDate, round1Timer, round2Timer }) {
-    const date = placementDate || new Date().toISOString().slice(0, 10)
+    const date = placementDate || todayIST()
     const baseId = `${slugify(name) || 'drive'}-${date.replace(/[^0-9]/g, '')}`
     const drive = {
       name, placementDate: date,
@@ -302,17 +303,28 @@ export const firebaseService = {
     if (!code || !code.trim()) {
       return { passed: 0, total: tests.length, results: tests.map(tc => ({ visible: !!tc.visible, input: tc.input, expected: tc.output, actual: '', passed: false, error: 'No code submitted' })) }
     }
+    // Callers save nothing for this shape, so the question stays pending: a
+    // runner failure must never turn into a stored zero.
+    const unreachable = () => ({ passed: 0, total: tests.length, results: tests.map(tc => ({ visible: !!tc.visible, input: tc.input, expected: tc.output, actual: '', passed: false, error: 'Runner not reachable' })) })
     let data
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 90000)
     try {
       const resp = await fetch(`${runnerUrl}/batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ language, code, inputs: tests.map(tc => tc.input) }),
+        signal: controller.signal,
       })
+      if (!resp.ok) return unreachable()
       data = await resp.json()
     } catch (e) {
-      return { passed: 0, total: tests.length, results: tests.map(tc => ({ visible: !!tc.visible, input: tc.input, expected: tc.output, actual: '', passed: false, error: 'Runner not reachable' })) }
+      return unreachable()
+    } finally {
+      clearTimeout(timer)
     }
+    // runnerError: the compiler was missing or timed out.
+    if (!data || data.runnerError || (!data.compileError && !Array.isArray(data.results))) return unreachable()
     if (data.compileError) {
       return { passed: 0, total: tests.length, results: tests.map(tc => ({ visible: !!tc.visible, input: tc.input, expected: tc.output, actual: '', passed: false, error: 'Compilation failed' })) }
     }
@@ -320,7 +332,7 @@ export const firebaseService = {
     const results = tests.map((tc, i) => {
       const r = (data.results && data.results[i]) || {}
       const error = r.timedOut ? 'Timed out' : (r.stderr && r.exitCode !== 0 ? 'Runtime error' : '')
-      const ok = !r.timedOut && String(r.stdout || '').trim() === String(tc.output).trim()
+      const ok = !r.timedOut && r.exitCode === 0 && String(r.stdout || '').trim() === String(tc.output).trim()
       if (ok) passed++
       return { visible: !!tc.visible, input: tc.input, expected: tc.output, actual: r.stdout || '', passed: ok, error }
     })
@@ -435,6 +447,29 @@ export const firebaseService = {
     })
   },
 
+  // Resolve a stored expected answer to option text. Questions saved by the old
+  // admin form hold the option INDEX instead of the text.
+  resolveAnswer(value, options) {
+    if (value == null) return null
+    const opts = Array.isArray(options) ? options.map(String) : []
+    const s = String(value)
+    if (opts.includes(s)) return s
+    if (/^\d+$/.test(s) && opts[Number(s)] !== undefined) return opts[Number(s)]
+    return s
+  },
+
+  // True when a choice question has no usable answer key.
+  hasAnswerKeyProblem(q) {
+    if (q.type !== 'single' && q.type !== 'mcq') return false
+    const opts = Array.isArray(q.options) ? q.options.map(String) : []
+    const raw = q.type === 'single' ? [q.correctAnswer] : (q.correctAnswers || [])
+    if (!raw.length) return true
+    return raw.some(v => {
+      const r = this.resolveAnswer(v, opts)
+      return r == null || r === '' || !opts.includes(r)
+    })
+  },
+
   // Grade a Round 1 submission against the question pool.
   // Uses the candidate's stored selectionIds (the questions they were actually
   // served) when present, else falls back to answered ids. Returns totals,
@@ -469,11 +504,11 @@ export const firebaseService = {
       let expected = null
       let given = null
       if (q.type === 'single') {
-        expected = q.correctAnswer != null ? q.correctAnswer : null
+        expected = this.resolveAnswer(q.correctAnswer, q.options)
         given = (ans != null && ans !== '') ? ans : null
         correct = expected != null ? given === expected : null
       } else if (q.type === 'mcq') {
-        const ca = (q.correctAnswers || []).slice().sort()
+        const ca = (q.correctAnswers || []).map(v => this.resolveAnswer(v, q.options)).sort()
         const ua = (Array.isArray(ans) ? ans : []).slice().sort()
         expected = ca.join(', ')
         given = ua.join(', ')
@@ -612,11 +647,10 @@ export const firebaseService = {
   // device using the same roll is blocked at registration from that moment.
   async markRound1Started(orgId, driveId, email) {
     if (isFirebaseConfigured()) {
-      try {
-        await updateDoc(doc(db, 'orgs', orgId, 'drives', driveId, 'candidates', email), {
-          round1Status: 'in_progress', round1StartedAt: Date.now(),
-        })
-      } catch (e) { /* non-fatal: display/logic falls back to submitTime */ }
+      // Errors propagate; the caller treats them as non-fatal.
+      await updateDoc(doc(db, 'orgs', orgId, 'drives', driveId, 'candidates', email), {
+        round1Status: 'in_progress', round1StartedAt: Date.now(),
+      })
       return
     }
     const scope = `${orgId}__${driveId}`
@@ -718,6 +752,35 @@ export const firebaseService = {
     }
   },
 
+  // Remove a candidate and everything recorded for them, so the same roll
+  // number can register again.
+  async resetCandidate(orgId, driveId, candidateKey) {
+    if (isFirebaseConfigured()) {
+      const base = ['orgs', orgId, 'drives', driveId, 'candidates', candidateKey]
+      for (const sub of ['submissions', 'audit', 'executions']) {
+        const snap = await getDocs(collection(db, ...base, sub))
+        for (let i = 0; i < snap.docs.length; i += 450) {
+          const batch = writeBatch(db)
+          snap.docs.slice(i, i + 450).forEach(d => batch.delete(d.ref))
+          await batch.commit()
+        }
+      }
+      // Last, so a partial failure leaves the candidate listed and retryable.
+      await deleteDoc(doc(db, ...base))
+      return
+    }
+    const scope = `${orgId}__${driveId}`
+    const candidates = await this.getDriveCandidates(orgId, driveId)
+    localStorage.setItem(`ia_dc_${scope}`, JSON.stringify(candidates.filter(c => c.id !== candidateKey)))
+    ;[
+      `ia_dr1_${scope}_${candidateKey}`,
+      `ia_dr2_${scope}_${candidateKey}`,
+      `ia_dexec_${scope}_${candidateKey}`,
+      `ia_daudit_${scope}_${candidateKey}_r1`,
+      `ia_daudit_${scope}_${candidateKey}_r2`,
+    ].forEach(k => localStorage.removeItem(k))
+  },
+
   // ---- SUBMISSIONS (per drive) ----
   // Persist Round 1 progress the moment a section is submitted (instant update
   // for admins). Marks the candidate 'in_progress' (not final).
@@ -739,22 +802,44 @@ export const firebaseService = {
     return true
   },
 
-  async submitRound1(orgId, driveId, email, payload) {
+  // Two steps so a retry can resume: (1) write the answers, (2) flag the
+  // candidate as submitted.
+  async submitRound1(orgId, driveId, email, payload, { submissionWritten = false, isRetry = false, onSubmissionWritten } = {}) {
+    if (!submissionWritten) {
+      try {
+        await this.writeRound1Submission(orgId, driveId, email, payload)
+      } catch (e) {
+        // The rules deny this write only when a final submission (submitTime)
+        // already exists, i.e. an earlier attempt got through.
+        if (!(isRetry && e && e.code === 'permission-denied')) throw e
+      }
+      if (onSubmissionWritten) onSubmissionWritten()
+    }
+    await this.markRound1Submitted(orgId, driveId, email)
+    return true
+  },
+
+  async writeRound1Submission(orgId, driveId, email, payload) {
     const data = { ...payload, email, submittedAt: Date.now() }
-    const scope = `${orgId}__${driveId}`
     if (isFirebaseConfigured()) {
       await setDoc(doc(db, 'orgs', orgId, 'drives', driveId, 'candidates', email, 'submissions', 'round1'), data)
-      await updateDoc(doc(db, 'orgs', orgId, 'drives', driveId, 'candidates', email), { round1Status: 'submitted', round1SubmittedAt: serverTimestamp() })
-      return true
+      return
     }
-    localStorage.setItem(`ia_dr1_${scope}_${email}`, JSON.stringify(data))
+    localStorage.setItem(`ia_dr1_${orgId}__${driveId}_${email}`, JSON.stringify(data))
+  },
+
+  async markRound1Submitted(orgId, driveId, email) {
+    const scope = `${orgId}__${driveId}`
+    if (isFirebaseConfigured()) {
+      await updateDoc(doc(db, 'orgs', orgId, 'drives', driveId, 'candidates', email), { round1Status: 'submitted', round1SubmittedAt: serverTimestamp() })
+      return
+    }
     const candidates = await this.getDriveCandidates(orgId, driveId)
     const idx = candidates.findIndex(c => c.email === email)
     if (idx >= 0) {
       candidates[idx].round1Status = 'submitted'
       localStorage.setItem(`ia_dc_${scope}`, JSON.stringify(candidates))
     }
-    return true
   },
 
   // Fetch a candidate's Round 1 submission (works in Firestore + localStorage).

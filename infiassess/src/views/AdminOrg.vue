@@ -142,6 +142,7 @@
 <script>
 import { firebaseService } from '@/services/firebaseService'
 import DataTable from '@/components/DataTable.vue'
+import { todayIST } from '@/utils/date'
 
 export default {
   name: 'AdminOrg',
@@ -160,7 +161,7 @@ export default {
         { id: 'actions', header: '', enableSorting: false, meta: { align: 'right' } },
       ],
       creating: false,
-      newDrive: { show: false, name: '', placementDate: new Date().toISOString().slice(0, 10), round1Timer: 45 },
+      newDrive: { show: false, name: '', placementDate: todayIST(), round1Timer: 45 },
       deleteDialog: { show: false, drive: null },
       snackbar: { show: false, text: '', color: 'success' },
     }
@@ -178,7 +179,7 @@ export default {
   methods: {
     // R1 status: manually off → "Off"; else by placement date vs today.
     statusOf(d) {
-      const today = new Date().toISOString().slice(0, 10)
+      const today = todayIST()
       if (d.round1Active === false) return { label: 'Off', color: 'rgba(17,17,17,0.07)', text: 'rgba(17,17,17,0.45)' }
       if (d.placementDate && d.placementDate > today) return { label: 'Scheduled', color: 'rgba(37,99,235,0.12)', text: '#2563EB' }
       if (d.placementDate === today) return { label: 'Active', color: 'rgba(76,175,80,0.15)', text: '#4caf50' }
@@ -200,7 +201,7 @@ export default {
       }
     },
     openNewDrive() {
-      this.newDrive = { show: true, name: '', placementDate: new Date().toISOString().slice(0, 10), round1Timer: 45 }
+      this.newDrive = { show: true, name: '', placementDate: todayIST(), round1Timer: 45 }
     },
     async createDrive() {
       if (this.$refs.driveForm && !this.$refs.driveForm.validate()) return

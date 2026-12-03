@@ -2,8 +2,12 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Only admins have accounts, so "authenticated" == admin.
-    function isAdmin() { return request.auth != null; }
+    // Admin allowlist. FILL THIS IN BEFORE DEPLOYING: with the placeholder,
+    // nobody has admin access. Use lowercase email addresses.
+    function isAdmin() {
+      return request.auth != null &&
+        request.auth.token.email in ['REPLACE_ME@infiligence.com'];
+    }
 
     match /orgs/{orgId} {
       allow read: if true;                 // candidates need the college name
@@ -59,6 +63,7 @@ service cloud.firestore {
             allow update: if isAdmin() ||
               (!('codingGrades' in request.resource.data) &&
                !('submitTime' in resource.data));
+            allow delete: if isAdmin();   // admin "Reset candidate"
           }
           // Proctoring trail + code executions: candidate writes their own.
           match /audit/{doc}      { allow read: if isAdmin(); allow write: if true; }
