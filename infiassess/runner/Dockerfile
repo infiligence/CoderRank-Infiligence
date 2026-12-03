@@ -1,6 +1,6 @@
 # Code runner with the language toolchains the "Run" button needs.
 # Node is the base; add C/C++ (build-essential → gcc/g++/cc/c++), Python 3, and a JDK.
-FROM node:18-bullseye-slim
+FROM node:18-bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
