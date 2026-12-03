@@ -536,7 +536,15 @@
           <v-card class="ia-card pa-10 text-center" elevation="0">
             <v-icon size="64" color="error" class="mb-4">mdi-calendar-remove-outline</v-icon>
             <h2 class="black--text text-h5 font-weight-700 mb-3">Assessment Not Available</h2>
-            <p v-if="notOpen" class="text-body-1 mb-0" style="color:rgba(17,17,17,0.7)">
+            <template v-if="notFound">
+              <p class="text-body-1 mb-2" style="color:rgba(17,17,17,0.7)">
+                This assessment link is not valid.
+              </p>
+              <p class="text-body-2 mb-0" style="color:rgba(17,17,17,0.5)">
+                Check the link with your invigilator.
+              </p>
+            </template>
+            <p v-else-if="notOpen" class="text-body-1 mb-0" style="color:rgba(17,17,17,0.7)">
               This assessment is not open yet. Please wait for the invigilator.
             </p>
             <template v-else>
@@ -597,6 +605,7 @@ export default {
       submitAttempted: false,   // a final submit has been sent at least once
       submissionWritten: false, // answers saved; only the status update remains
       notOpen: false,           // drive.round1Active === false
+      notFound: false,          // no drive exists at this link
       nextCandidateDialog: false,
 
       org: null,
@@ -774,7 +783,14 @@ export default {
       // College is fixed by the assessment link.
       this.form.collegeName = (org && org.name) || this.orgSlug
 
-      if (this.drive && this.drive.round1Active === false) {
+      if (!this.drive) {
+        this.notFound = true
+        this.phase = 'invalid'
+        this.initializing = false
+        return
+      }
+
+      if (this.drive.round1Active === false) {
         this.notOpen = true
         this.phase = 'invalid'
         this.initializing = false
