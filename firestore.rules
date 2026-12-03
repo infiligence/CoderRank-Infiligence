@@ -2,11 +2,10 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Admin allowlist. FILL THIS IN BEFORE DEPLOYING: with the placeholder,
-    // nobody has admin access. Use lowercase email addresses.
+    // Admin allowlist. Use lowercase email addresses.
     function isAdmin() {
       return request.auth != null &&
-        request.auth.token.email in ['REPLACE_ME@infiligence.com'];
+        request.auth.token.email in ['kousic2000@gmail.com'];
     }
 
     match /orgs/{orgId} {
@@ -65,9 +64,16 @@ service cloud.firestore {
                !('submitTime' in resource.data));
             allow delete: if isAdmin();   // admin "Reset candidate"
           }
-          // Proctoring trail + code executions: candidate writes their own.
-          match /audit/{doc}      { allow read: if isAdmin(); allow write: if true; }
-          match /executions/{doc} { allow read: if isAdmin(); allow write: if true; }
+          // Proctoring trail + code executions: candidates are anonymous, so they
+          // may add entries, but cannot edit or delete them.
+          match /audit/{doc} {
+            allow create: if true;
+            allow read, update, delete: if isAdmin();
+          }
+          match /executions/{doc} {
+            allow create: if true;
+            allow read, update, delete: if isAdmin();
+          }
         }
       }
     }
